@@ -34,24 +34,31 @@ async function init() {
     }
   });
 }
+let enabledToggleSeq = 0;
 $("enabled").addEventListener("change", async (e) => {
   const enabled = e.target.checked;
+  const seq = ++enabledToggleSeq;
   try {
     await chrome.storage.local.set({ enabled });
   } catch (error) {
+    if (seq !== enabledToggleSeq) return;
     e.target.checked = !enabled;
     $("status").textContent = "失敗: " + error;
     return;
   }
-  if (enabled) {
-    try {
-      $("status").textContent = "モデル準備中…（初回は約10MB取得）";
-      const res = await chrome.runtime.sendMessage({ type: "warmup", voice: $("voice").value, reader: globalThis.normalizeReader($("reader").value) });
-      if (!res?.ok) throw new Error(res?.error || "モデル準備に失敗しました");
-      $("status").textContent = "準備完了";
-    } catch (error) {
-      $("status").textContent = "失敗: " + error;
-    }
+  if (seq !== enabledToggleSeq) return;
+  if (!enabled) {
+    $("status").textContent = "";
+    return;
+  }
+  try {
+    $("status").textContent = "モデル準備中…（初回は約10MB取得）";
+    const res = await chrome.runtime.sendMessage({ type: "warmup", voice: $("voice").value, reader: globalThis.normalizeReader($("reader").value) });
+    if (!res?.ok) throw new Error(res?.error || "モデル準備に失敗しました");
+    // 素早くOFFに戻されていたら、先行warmupの結果でステータスを上書きしない。
+    if (seq === enabledToggleSeq && $("enabled").checked) $("status").textContent = "準備完了";
+  } catch (error) {
+    if (seq === enabledToggleSeq && $("enabled").checked) $("status").textContent = "失敗: " + error;
   }
 });
 function warmupSelectedVoice() {
@@ -63,19 +70,29 @@ function warmupSelectedVoice() {
   }).catch(() => {});
 }
 $("voice").addEventListener("change", async (e) => {
-  await chrome.storage.local.set({ voice: e.target.value });
+  try {
+    await chrome.storage.local.set({ voice: e.target.value });
+  } catch (error) {
+    $("status").textContent = "失敗: " + error;
+    return;
+  }
   warmupSelectedVoice();
 });
 $("reader").addEventListener("change", async (e) => {
   const reader = globalThis.normalizeReader(e.target.value);
-  await chrome.storage.local.set({ reader });
+  try {
+    await chrome.storage.local.set({ reader });
+  } catch (error) {
+    $("status").textContent = "失敗: " + error;
+    return;
+  }
   warmupSelectedVoice();
 });
 $("test").addEventListener("click", async () => {
   try {
     $("status").textContent = "合成中…";
     const res = await chrome.runtime.sendMessage({ type: "speak", text: "こんにちは。ヤッチョだよ。読み上げのテストだよ。", voice: $("voice").value, reader: globalThis.normalizeReader($("reader").value) });
-    if (res?.ok === false) throw new Error(res.error || "テスト再生に失敗しました");
+    if (!res?.ok) throw new Error(res?.error || "テスト再生に失敗しました");
     $("status").textContent = "";
   } catch (error) {
     $("status").textContent = "失敗: " + error;
@@ -84,13 +101,18 @@ $("test").addEventListener("click", async () => {
 $("stop").addEventListener("click", async () => {
   try {
     const res = await chrome.runtime.sendMessage({ type: "stop" });
-    if (res?.ok === false) throw new Error(res.error || "停止に失敗しました");
+    if (!res?.ok) throw new Error(res?.error || "停止に失敗しました");
   } catch (error) {
     $("status").textContent = "失敗: " + error;
   }
 });
 $("save").addEventListener("click", async () => {
-  await chrome.storage.local.set({ selector: $("selector").value.trim() });
+  try {
+    await chrome.storage.local.set({ selector: $("selector").value.trim() });
+  } catch (error) {
+    $("status").textContent = "失敗: " + error;
+    return;
+  }
   $("status").textContent = "保存したよ。ページを再読み込みしてね。";
 });
 $("picker").addEventListener("click", async () => {
@@ -112,7 +134,12 @@ $("copyLog").addEventListener("click", async () => {
   }
 });
 $("clearLog").addEventListener("click", async () => {
-  await chrome.storage.local.set({ debugLog: [], offscreenLog: [] });
+  try {
+    await chrome.storage.local.set({ debugLog: [], offscreenLog: [] });
+  } catch (error) {
+    $("status").textContent = "失敗: " + error;
+    return;
+  }
   renderLog();
 });
 init();
@@ -120,7 +147,12 @@ init();
 async function setVolume(v) {
   v = Math.max(0, Math.min(200, Math.round(Number(v) || 0)));
   $("volumeRange").value = v; $("volumeNum").value = v;
-  await chrome.storage.local.set({ volume: v });
+  try {
+    await chrome.storage.local.set({ volume: v });
+  } catch (error) {
+    $("status").textContent = "失敗: " + error;
+    return;
+  }
   chrome.runtime.sendMessage({ type: "volume" }).catch(() => {});
 }
 $("volumeRange").addEventListener("input", (e) => setVolume(e.target.value));
@@ -135,7 +167,12 @@ $("volumeNum").addEventListener("change", (e) => {
 async function setSpeed(v) {
   v = globalThis.clampSpeed(v);
   $("speedRange").value = v; $("speedNum").value = v.toFixed(2);
-  await chrome.storage.local.set({ speed: v });
+  try {
+    await chrome.storage.local.set({ speed: v });
+  } catch (error) {
+    $("status").textContent = "失敗: " + error;
+    return;
+  }
   chrome.runtime.sendMessage({ type: "speed", speed: v }).catch(() => {});
 }
 $("speedRange").addEventListener("input", (e) => setSpeed(e.target.value));
@@ -147,6 +184,23 @@ $("speedNum").addEventListener("change", (e) => {
   }
   setSpeed(value);
 });
+let userDictionaryTimer = null;
+let userDictionaryPending = null;
+async function saveUserDictionary() {
+  if (userDictionaryTimer) { clearTimeout(userDictionaryTimer); userDictionaryTimer = null; }
+  if (userDictionaryPending === null) return;
+  const value = userDictionaryPending;
+  userDictionaryPending = null;
+  try {
+    await chrome.storage.local.set({ userDictionary: value });
+  } catch (error) {
+    $("status").textContent = "失敗: " + error;
+  }
+}
 $("userDictionary").addEventListener("input", (e) => {
-  chrome.storage.local.set({ userDictionary: e.target.value });
+  userDictionaryPending = e.target.value;
+  if (userDictionaryTimer) clearTimeout(userDictionaryTimer);
+  userDictionaryTimer = setTimeout(saveUserDictionary, 300);
 });
+// ポップアップを閉じる直前の入力を取りこぼさないよう、未保存分を流す。
+window.addEventListener("pagehide", saveUserDictionary);

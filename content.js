@@ -2,6 +2,16 @@
 const GENERATION = (window.__yachiyoTtsGeneration || 0) + 1;
 window.__yachiyoTtsGeneration = GENERATION;
 const isCurrentGeneration = () => window.__yachiyoTtsGeneration === GENERATION;
+// 再注入時に旧世代のリスナーを蓄積させない。DOMリスナーは AbortController で一括解除し、
+// chrome.* のリスナーと MutationObserver は前世代の参照を保持して明示的に外す。
+if (window.__yachiyoTtsAbort) { try { window.__yachiyoTtsAbort.abort(); } catch {} }
+const abortController = new AbortController();
+window.__yachiyoTtsAbort = abortController;
+const listenerSignal = abortController.signal;
+if (window.__yachiyoTtsOnMessage) { try { chrome.runtime.onMessage.removeListener(window.__yachiyoTtsOnMessage); } catch {} }
+if (window.__yachiyoTtsOnStorageChanged) { try { chrome.storage.onChanged.removeListener(window.__yachiyoTtsOnStorageChanged); } catch {} }
+if (window.__yachiyoTtsObserver) { try { window.__yachiyoTtsObserver.disconnect(); } catch {} }
+if (window.__yachiyoTtsComposerTimer) { clearInterval(window.__yachiyoTtsComposerTimer); }
 
 // Museのアシスタント返信を検出し、確定した文から順に読み上げへ送る。
 // 検出は2方式: (A) セレクタ方式 (B) セレクタに依存しないヒューリスティック方式。
@@ -51,8 +61,23 @@ function recordSubmission(text, how) {
 }
 
 // ---------- デバッグログ（ローカル保存のみ、ポップアップで表示） ----------
-const debugBuffer = [];
+// 未保存分だけを保持し、保存時に既存ログへ追記する。タブごとのバッファを
+// 丸ごと書き戻すと複数タブで互いのログを上書き消去してしまうため。
+const debugPending = [];
 let debugTimer = null;
+async function flushDebugLog() {
+  if (!isCurrentGeneration() || debugPending.length === 0) return;
+  const batch = debugPending.splice(0);
+  try {
+    const stored = await chrome.storage.local.get({ debugLog: [] });
+    if (!isCurrentGeneration()) return;
+    const existing = Array.isArray(stored.debugLog) ? stored.debugLog : [];
+    await chrome.storage.local.set({ debugLog: existing.concat(batch).slice(-40) });
+  } catch {
+    debugPending.unshift(...batch);
+    if (debugPending.length > 40) debugPending.splice(0, debugPending.length - 40);
+  }
+}
 function debugLog(kind, el, text) {
   if (!isCurrentGeneration()) return;
   const attrs = {};
@@ -63,19 +88,16 @@ function debugLog(kind, el, text) {
       }
     }
   }
-  debugBuffer.push({
+  debugPending.push({
     time: new Date().toLocaleTimeString("ja-JP"),
     kind,
     tag: el ? el.tagName.toLowerCase() : "",
     attrs,
     text: (text || "").slice(0, 80)
   });
-  if (debugBuffer.length > 40) debugBuffer.splice(0, debugBuffer.length - 40);
+  if (debugPending.length > 40) debugPending.splice(0, debugPending.length - 40);
   clearTimeout(debugTimer);
-  debugTimer = setTimeout(() => {
-    if (!isCurrentGeneration()) return;
-    chrome.storage.local.set({ debugLog: debugBuffer.slice(-40) }).catch(() => {});
-  }, 500);
+  debugTimer = setTimeout(flushDebugLog, 500);
 }
 
 // ---------- テキスト整形 ----------
@@ -410,9 +432,10 @@ function speak(text, el) {
   // 辞書置換→漢数字変換→文末「だよ。」を「だょ。」に置換（ハイライト照合用の原文は変更しない）
   const spoken = convertNumbers(applyUserDictionary(text)).replace(/だよ。/g, "だょ。");
   speakChain = speakChain
-    .then(() => {
+    .then(async () => {
       if (!isCurrentGeneration()) return;
-      return chrome.runtime.sendMessage({ type: "speak", id, text: spoken, voice });
+      const res = await chrome.runtime.sendMessage({ type: "speak", id, text: spoken, voice });
+      if (!res?.ok) throw new Error(res?.error || "読み上げの送信に失敗しました");
     })
     .catch((e) => {
       clearHighlight(id, true);
@@ -604,13 +627,21 @@ function markSeen(el) {
 }
 
 // ---------- (A) セレクタ方式 ----------
+let lastInvalidSelector = "";
 function findBySelector() {
   const selectors = settings.selector ? [settings.selector] : DEFAULT_SELECTORS;
   for (const sel of selectors) {
     try {
       const found = [...document.querySelectorAll(sel)].filter((el) => cleanText(el).length > 0);
+      if (sel === settings.selector) lastInvalidSelector = "";
       if (found.length) return found;
-    } catch {}
+    } catch (e) {
+      // ユーザー指定セレクタの構文エラーは設定ミスに気づけるようログに残す（同じ値は1回だけ）。
+      if (sel === settings.selector && lastInvalidSelector !== sel) {
+        lastInvalidSelector = sel;
+        debugLog("selector-error", null, `セレクタが不正です: ${sel} (${e?.name || e})`);
+      }
+    }
   }
   return [];
 }
@@ -742,17 +773,17 @@ function watchComposer() {
     if (t && (t.tagName === "TEXTAREA" || t.isContentEditable)) {
       current = t.value !== undefined ? t.value : t.innerText || "";
     }
-  }, true);
+  }, { capture: true, signal: listenerSignal });
   document.addEventListener("keydown", (e) => {
     if (!isCurrentGeneration()) return;
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) snapshot("enter");
-  }, true);
+  }, { capture: true, signal: listenerSignal });
   const onPress = (e) => {
     if (!isCurrentGeneration()) return;
     const btn = e.target.closest && e.target.closest("button");
     if (btn && /送信|send/i.test(btn.getAttribute("aria-label") || btn.textContent || "")) snapshot("button");
   };
-  document.addEventListener("pointerdown", onPress, true);
+  document.addEventListener("pointerdown", onPress, { capture: true, signal: listenerSignal });
   // 入力欄が非空→空になったら送信とみなす（音声入力・オプション選択等の経路も拾う）
   const composerTimer = setInterval(() => {
     if (!isCurrentGeneration()) {
@@ -766,13 +797,14 @@ function watchComposer() {
       current = "";
     }
   }, 400);
+  window.__yachiyoTtsComposerTimer = composerTimer;
 }
 
 // ---------- スキャン ----------
 const spokenBlockAt = new Map();
 let lastScrollUpAt = 0;
-window.addEventListener("wheel", (e) => { if (isCurrentGeneration() && e.deltaY < 0) lastScrollUpAt = Date.now(); }, { passive: true, capture: true });
-window.addEventListener("keydown", (e) => { if (isCurrentGeneration() && (e.key === "PageUp" || e.key === "Home")) lastScrollUpAt = Date.now(); }, true);
+window.addEventListener("wheel", (e) => { if (isCurrentGeneration() && e.deltaY < 0) lastScrollUpAt = Date.now(); }, { passive: true, capture: true, signal: listenerSignal });
+window.addEventListener("keydown", (e) => { if (isCurrentGeneration() && (e.key === "PageUp" || e.key === "Home")) lastScrollUpAt = Date.now(); }, { capture: true, signal: listenerSignal });
 function isScrolledUp(el) {
   // 上方向へスクロールしている最中（と直後）に現れた発言だけ過去分とみなす。
   // スクロール量や末尾距離での判定は最新発言まで止めてしまうため使わない。
@@ -962,11 +994,12 @@ function startPicker() {
     setTimeout(() => done.remove(), 4000);
   };
   const onKey = (e) => { if (!isCurrentGeneration() || e.key === "Escape") cleanup(); };
-  document.addEventListener("mousemove", onMove, true);
-  document.addEventListener("click", onClick, true);
-  document.addEventListener("keydown", onKey, true);
+  document.addEventListener("mousemove", onMove, { capture: true, signal: listenerSignal });
+  document.addEventListener("click", onClick, { capture: true, signal: listenerSignal });
+  document.addEventListener("keydown", onKey, { capture: true, signal: listenerSignal });
+  listenerSignal.addEventListener("abort", cleanup, { once: true });
 }
-chrome.runtime.onMessage.addListener((msg) => {
+const onRuntimeMessage = (msg) => {
   if (!isCurrentGeneration()) return;
   if (msg?.type === "startPicker") startPicker();
   if (msg?.type === "speakState" && msg.id) {
@@ -977,19 +1010,21 @@ chrome.runtime.onMessage.addListener((msg) => {
     clearAllHighlights();
     discardPendingBatch("stop", true);
   }
-});
+};
+window.__yachiyoTtsOnMessage = onRuntimeMessage;
+chrome.runtime.onMessage.addListener(onRuntimeMessage);
 window.addEventListener("pagehide", () => {
   if (!isCurrentGeneration()) return;
   clearAllHighlights();
   discardPendingBatch("pagehide", false);
-});
+}, { signal: listenerSignal });
 
 // ---------- 初期化 ----------
 async function init() {
   settings = await chrome.storage.local.get(settings);
   if (!isCurrentGeneration()) return;
   compiledUserDictionary = compileUserDictionary(settings.userDictionary);
-  chrome.storage.onChanged.addListener((changes) => {
+  const onStorageChanged = (changes) => {
     if (!isCurrentGeneration()) return;
     for (const [k, v] of Object.entries(changes)) {
       if (k in settings) settings[k] = v.newValue;
@@ -1000,7 +1035,9 @@ async function init() {
       discardPendingBatch("disabled", true);
     }
     if (changes.enabled || changes.voice || changes.reader) warmup();
-  });
+  };
+  window.__yachiyoTtsOnStorageChanged = onStorageChanged;
+  chrome.storage.onChanged.addListener(onStorageChanged);
   watchComposer();
   let debounce = null;
   const observer = new MutationObserver(() => {
@@ -1012,6 +1049,7 @@ async function init() {
     clearTimeout(debounce);
     debounce = setTimeout(scan, 150);
   });
+  window.__yachiyoTtsObserver = observer;
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   scan();
 }
