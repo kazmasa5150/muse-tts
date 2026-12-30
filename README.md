@@ -51,4 +51,4 @@ Muse（muse.ai）のチャットで、アシスタントの返信をブラウザ
 - mame-tts: Apache License 2.0（shunmoridev）
 - LexiBit-Yomi: コードは Apache License 2.0、モデルと辞書データは CC BY-SA 4.0（sizumita）。モデルは同梱せず初回に Hugging Face から取得します。
 
-この拡張機能自体のコードは、個人利用の範囲で自由に改変して使ってください。
+この拡張機能自体のコードは Apache License 2.0（ルートの `LICENSE`）です。
