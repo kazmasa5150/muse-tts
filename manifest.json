@@ -1,0 +1,39 @@
+{
+ "action": {
+  "default_popup": "popup.html",
+  "default_title": "Muse読み上げ"
+ },
+ "background": {
+  "service_worker": "background.js"
+ },
+ "content_scripts": [
+  {
+   "js": [
+    "content.js"
+   ],
+   "matches": [
+    "https://muse.ai/*",
+    "https://*.muse.ai/*"
+   ],
+   "run_at": "document_idle"
+  }
+ ],
+ "content_security_policy": {
+  "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+ },
+ "description": "Museのアシスタント返信をchibi-tts、LexiBit-Yomi、mame-ttsで読み上げます。テキストは外部に送信されません（初回モデル取得を除く）。",
+ "host_permissions": [
+  "https://muse.ai/*",
+  "https://*.muse.ai/*",
+  "https://huggingface.co/*"
+ ],
+ "manifest_version": 3,
+ "name": "Muse読み上げ（非公式）",
+ "permissions": [
+  "storage",
+  "offscreen",
+  "activeTab",
+  "scripting"
+ ],
+ "version": "1.4.4"
+}
