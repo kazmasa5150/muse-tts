@@ -65,18 +65,23 @@ function recordSubmission(text, how) {
 // 丸ごと書き戻すと複数タブで互いのログを上書き消去してしまうため。
 const debugPending = [];
 let debugTimer = null;
-async function flushDebugLog() {
-  if (!isCurrentGeneration() || debugPending.length === 0) return;
-  const batch = debugPending.splice(0);
-  try {
-    const stored = await chrome.storage.local.get({ debugLog: [] });
-    if (!isCurrentGeneration()) return;
-    const existing = Array.isArray(stored.debugLog) ? stored.debugLog : [];
-    await chrome.storage.local.set({ debugLog: existing.concat(batch).slice(-40) });
-  } catch {
-    debugPending.unshift(...batch);
-    if (debugPending.length > 40) debugPending.splice(0, debugPending.length - 40);
-  }
+let debugFlushChain = Promise.resolve();
+function flushDebugLog() {
+  if (!isCurrentGeneration() || debugPending.length === 0) return debugFlushChain;
+  debugFlushChain = debugFlushChain.then(async () => {
+    if (!isCurrentGeneration() || debugPending.length === 0) return;
+    const batch = debugPending.splice(0);
+    try {
+      const stored = await chrome.storage.local.get({ debugLog: [] });
+      if (!isCurrentGeneration()) return;
+      const existing = Array.isArray(stored.debugLog) ? stored.debugLog : [];
+      await chrome.storage.local.set({ debugLog: existing.concat(batch).slice(-40) });
+    } catch {
+      debugPending.unshift(...batch);
+      if (debugPending.length > 40) debugPending.splice(0, debugPending.length - 40);
+    }
+  });
+  return debugFlushChain;
 }
 function debugLog(kind, el, text) {
   if (!isCurrentGeneration()) return;
@@ -191,12 +196,15 @@ const HIGHLIGHT_EXCLUDED = "pre, code, table, button, svg, [aria-hidden='true']"
 let nextUtteranceId = 1;
 const utterances = new Map(); // id -> { el, text }
 const activeHighlights = new Map(); // id -> { range, timer }
-const lastMatchEnd = new WeakMap(); // el -> last matched compact end index
+const lastMatchEnd = new WeakMap(); // el -> last matched raw end index
 let highlightStyleInjected = false;
 
 function supportsHighlight() {
   return typeof CSS !== "undefined" && !!CSS.highlights && typeof Highlight === "function";
 }
+// 再注入時は旧世代の clearHighlight / syncHighlights を世代ガードで止めるため、
+// 旧世代が残した共有ハイライトエントリを新世代の開始時（activeHighlightsが空の間）に消去する。
+if (supportsHighlight()) CSS.highlights.delete(HIGHLIGHT_NAME);
 function ensureHighlightStyle() {
   if (highlightStyleInjected || !supportsHighlight()) return;
   highlightStyleInjected = true;
@@ -206,7 +214,7 @@ function ensureHighlightStyle() {
   (document.head || document.documentElement).appendChild(style);
 }
 function syncHighlights() {
-  if (!supportsHighlight()) return;
+  if (!isCurrentGeneration() || !supportsHighlight()) return;
   if (activeHighlights.size === 0) {
     CSS.highlights.delete(HIGHLIGHT_NAME);
     return;
@@ -390,7 +398,7 @@ function startHighlight(id) {
   syncHighlights();
 }
 function clearHighlight(id, removeEntry = true) {
-  // 世代ガードなし: 旧世代のハイライト解除タイマーも効かせて表示残りを防ぐ
+  if (!isCurrentGeneration()) return;
   const h = activeHighlights.get(id);
   if (h) {
     clearTimeout(h.timer);
@@ -969,6 +977,7 @@ function startPicker() {
     document.removeEventListener("mousemove", onMove, true);
     document.removeEventListener("click", onClick, true);
     document.removeEventListener("keydown", onKey, true);
+    listenerSignal.removeEventListener("abort", cleanup);
   };
   const onClick = (e) => {
     if (!isCurrentGeneration()) { cleanup(); return; }

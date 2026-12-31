@@ -1,4 +1,7 @@
 const $ = (id) => document.getElementById(id);
+let userDictionaryTimer = null;
+let userDictionaryPending = null;
+let userDictionarySaving = 0;
 async function renderLog() {
   const { debugLog = [], offscreenLog = [] } = await chrome.storage.local.get({ debugLog: [], offscreenLog: [] });
   const lines = debugLog.map((e) => {
@@ -28,7 +31,7 @@ async function init() {
     if (changes.debugLog || changes.offscreenLog) renderLog();
     if (changes.reader) $("reader").value = globalThis.normalizeReader(changes.reader.newValue);
     if (changes.selector) $("selector").value = changes.selector.newValue || "";
-    if (changes.userDictionary) {
+    if (changes.userDictionary && userDictionaryPending === null && !userDictionaryTimer && userDictionarySaving === 0) {
       const next = changes.userDictionary.newValue || "";
       if ($("userDictionary").value !== next) $("userDictionary").value = next;
     }
@@ -184,17 +187,18 @@ $("speedNum").addEventListener("change", (e) => {
   }
   setSpeed(value);
 });
-let userDictionaryTimer = null;
-let userDictionaryPending = null;
 async function saveUserDictionary() {
   if (userDictionaryTimer) { clearTimeout(userDictionaryTimer); userDictionaryTimer = null; }
   if (userDictionaryPending === null) return;
   const value = userDictionaryPending;
   userDictionaryPending = null;
+  userDictionarySaving++;
   try {
     await chrome.storage.local.set({ userDictionary: value });
   } catch (error) {
     $("status").textContent = "失敗: " + error;
+  } finally {
+    userDictionarySaving--;
   }
 }
 $("userDictionary").addEventListener("input", (e) => {
