@@ -781,19 +781,33 @@ function findHeuristicBlocks() {
   return blocks;
 }
 
+function findComposerElement() {
+  const viewportHeight = window.innerHeight;
+  const candidates = [...document.querySelectorAll("textarea, [contenteditable='true']")]
+    .filter((el) => {
+      if (!isVisible(el)) return false;
+      const rect = el.getBoundingClientRect();
+      const bottomDistance = Math.abs(viewportHeight - rect.bottom);
+      const nearBottom = rect.bottom >= viewportHeight * 0.75 || bottomDistance <= 160;
+      return nearBottom && rect.height <= 200 && rect.left < window.innerWidth * 0.6;
+    });
+  candidates.sort((a, b) => {
+    const aRect = a.getBoundingClientRect();
+    const bRect = b.getBoundingClientRect();
+    const bottomDistance = Math.abs(viewportHeight - aRect.bottom) - Math.abs(viewportHeight - bRect.bottom);
+    return bottomDistance || aRect.height - bRect.height;
+  });
+  return candidates[0] || null;
+}
+
 // ユーザー入力の監視（送信内容を覚えて自分の発言を除外する）。
 // inputイベントだけでは音声入力・貼り付け・IME確定等で取りこぼすことがあるため、
 // (a) 入力欄の内容を常時ポーリング、(b) 非空→空の変化を送信として検出、
 // (c) Enter/送信ボタンのpointerdown・keydown時点のスナップショット、の3経路で記録する。
 function composerText() {
-  const els = document.querySelectorAll("textarea, [contenteditable='true']");
-  let best = "";
-  for (const el of els) {
-    if (!isVisible(el)) continue;
-    const v = el.tagName === "TEXTAREA" ? el.value : el.innerText || "";
-    if (v && v.trim().length > best.trim().length) best = v;
-  }
-  return best;
+  const el = findComposerElement();
+  if (!el) return "";
+  return (el.tagName === "TEXTAREA" ? el.value : el.innerText) || "";
 }
 function watchComposer() {
   let current = "";
@@ -848,7 +862,11 @@ function isScrolledUp(el) {
 function isChatPage() {
   // 読み上げるのはチャット（メイン／サイドチャット）の会話だけ。
   // フィードやライブラリなど会話以外の画面では読まない。
-  return !/^\/(feed|library|goals|ideas|spaces|settings|explore|profile)(\/|$)/.test(location.pathname);
+  if (!isExcludedPath()) return true;
+  return !!findComposerElement();
+}
+function isExcludedPath() {
+  return /^\/(feed|library|goals|ideas|spaces|settings|explore|profile)(\/|$)/.test(location.pathname);
 }
 let warmedKey = "";
 function warmup() {
@@ -879,9 +897,13 @@ function scan() {
     return;
   }
   warmup();
-  const bySelector = findBySelector();
+  const excludeRightDocumentPanel = isExcludedPath() && window.innerWidth > 900 && !!findComposerElement();
+  // 広い画面でチャット横に開いた文書パネルを読み上げない。狭い画面の中央寄せチャットは除外しない。
+  const isAllowedBlock = (el) =>
+    !excludeRightDocumentPanel || el.getBoundingClientRect().left < window.innerWidth * 0.55;
+  const bySelector = findBySelector().filter(isAllowedBlock);
   const heuristic = findHeuristicBlocks().filter((el) =>
-    !bySelector.some((s) => s === el || s.contains(el) || el.contains(s)));
+    isAllowedBlock(el) && !bySelector.some((s) => s === el || s.contains(el) || el.contains(s)));
   const all = [
     ...bySelector.map((el) => [el, "selector"]),
     ...heuristic.map((el) => [el, "heuristic"])
