@@ -2,6 +2,7 @@ const $ = (id) => document.getElementById(id);
 let userDictionaryTimer = null;
 let userDictionaryPending = null;
 let userDictionarySaving = 0;
+let userDictionaryRetryCount = 0;
 async function renderLog() {
   const { debugLog = [], offscreenLog = [] } = await chrome.storage.local.get({ debugLog: [], offscreenLog: [] });
   const lines = debugLog.map((e) => {
@@ -195,14 +196,24 @@ async function saveUserDictionary() {
   userDictionarySaving++;
   try {
     await chrome.storage.local.set({ userDictionary: value });
+    userDictionaryRetryCount = 0;
   } catch (error) {
     $("status").textContent = "失敗: " + error;
+    if (userDictionaryPending === null) {
+      userDictionaryPending = value;
+      if (userDictionaryRetryCount < 5) {
+        userDictionaryRetryCount++;
+        if (userDictionaryTimer) clearTimeout(userDictionaryTimer);
+        userDictionaryTimer = setTimeout(saveUserDictionary, 2000);
+      }
+    }
   } finally {
     userDictionarySaving--;
   }
 }
 $("userDictionary").addEventListener("input", (e) => {
   userDictionaryPending = e.target.value;
+  userDictionaryRetryCount = 0;
   if (userDictionaryTimer) clearTimeout(userDictionaryTimer);
   userDictionaryTimer = setTimeout(saveUserDictionary, 300);
 });

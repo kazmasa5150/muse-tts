@@ -66,7 +66,12 @@ function recordSubmission(text, how) {
 const debugPending = [];
 let debugTimer = null;
 let debugFlushChain = Promise.resolve();
+let debugRetryCount = 0;
 function flushDebugLog() {
+  if (debugTimer !== null) {
+    clearTimeout(debugTimer);
+    debugTimer = null;
+  }
   if (!isCurrentGeneration() || debugPending.length === 0) return debugFlushChain;
   debugFlushChain = debugFlushChain.then(async () => {
     if (!isCurrentGeneration() || debugPending.length === 0) return;
@@ -76,9 +81,17 @@ function flushDebugLog() {
       if (!isCurrentGeneration()) return;
       const existing = Array.isArray(stored.debugLog) ? stored.debugLog : [];
       await chrome.storage.local.set({ debugLog: existing.concat(batch).slice(-40) });
+      debugRetryCount = 0;
     } catch {
+      if (!isCurrentGeneration()) return;
       debugPending.unshift(...batch);
       if (debugPending.length > 40) debugPending.splice(0, debugPending.length - 40);
+      if (debugRetryCount < 5) {
+        debugRetryCount++;
+        const delay = 500 * (2 ** (debugRetryCount - 1));
+        if (debugTimer !== null) clearTimeout(debugTimer);
+        debugTimer = setTimeout(flushDebugLog, delay);
+      }
     }
   });
   return debugFlushChain;
@@ -169,6 +182,14 @@ function applyUserDictionary(text, dict = compiledUserDictionary) {
 // 日付・時刻（年月日時分秒）と、100%や0.4.2のような表記は変換しない。
 function toKanjiNumber(n) {
   if (n === 0) return "零";
+  if (n > 99999999) return String(n);
+  if (n >= 10000) {
+    // 8桁まで（億の位は助数詞側で表すため、ここでは万の位まで組み立てる）
+    let out = toKanjiNumber(Math.floor(n / 10000)) + "万";
+    const rest = n % 10000;
+    if (rest > 0) out += toKanjiNumber(rest);
+    return out;
+  }
   const digits = "一二三四五六七八九";
   const units = ["", "十", "百", "千"];
   let out = "";
@@ -182,10 +203,15 @@ function toKanjiNumber(n) {
   }
   return out;
 }
-const COUNTER_RE = /(?<![0-9０-９.])([0-9０-９]{1,4})(?=(?:文目|段落目|回目|段落|文字|個|本|人|枚|冊|台|匹|頭|羽|歳|才|円|万|億|文|回|名|件|種|色|階|番|位|点|問|章|節|巻|話|行|列|度|倍|割|つ))/g;
+const COUNTER_RE = /(?<![0-9０-９.,，])((?:[0-9０-９]{1,3}(?:[,，][0-9０-９]{3})+)|[0-9０-９]{1,4})(?=(文目|段落目|回目|段落|文字|個|本|人|枚|冊|台|匹|頭|羽|歳|才|円|万|億|文|回|名|件|種|色|階|番|位|点|問|章|節|巻|話|行|列|度|倍|割|つ))/g;
 function convertNumbers(text) {
-  return text.replace(COUNTER_RE, (m) => {
-    const n = Number(m.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)));
+  return text.replace(COUNTER_RE, (m, digits, counter) => {
+    const normalized = digits
+      .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+      .replace(/[,，]/g, "");
+    const n = Number(normalized);
+    if (!Number.isFinite(n) || n > 99999999) return m;
+    if ((counter === "万" || counter === "億") && n >= 10000) return m;
     return toKanjiNumber(n);
   });
 }
@@ -447,6 +473,7 @@ function speak(text, el) {
     })
     .catch((e) => {
       clearHighlight(id, true);
+      if (spokenTexts.get(key) === now) spokenTexts.delete(key);
       debugLog("speak-error", null, text + " / " + e);
     });
 }
@@ -657,7 +684,7 @@ function findBySelector() {
 // ---------- (B) ヒューリスティック方式 ----------
 // UI要素・入力欄・ナビゲーション等を除外し、新しく現れた本文らしい
 // テキストブロック（段落・リスト項目・見出し等）を返信候補として扱う。
-const BLOCK_TAGS = new Set(["P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "TD", "DT", "DD", "FIGCAPTION"]);
+const BLOCK_TAGS = new Set(["P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "TD", "FIGCAPTION"]);
 const UI_ANCESTOR = "nav, header, footer, aside, form, button, a, select, textarea, input, " +
   "[role='navigation'], [role='banner'], [role='complementary'], [role='button'], [role='menu'], " +
   "[role='menuitem'], [role='tab'], [role='tablist'], [role='toolbar'], [aria-hidden='true'], " +
@@ -687,14 +714,14 @@ function isUiElement(el) {
   if (el.closest(UI_ANCESTOR)) return true;
   // 許可ポップアップ等のダイアログ内は読まない
   if (el.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"]')) return true;
-  // 許可ポップアップの詳細表示（dt/dd、footnote/caption系クラス）は読まない
+  // DT/DD はBLOCK_TAGSから外したが、承認ポップアップ等で直接候補になった場合も
+  // 防御的に読まない。footnote/caption系クラスも除外する。
   if (el.tagName === "DT" || el.tagName === "DD") return true;
-  const cls0 = typeof el.className === "string" ? el.className : "";
-  if (/text-(footnote|caption)/.test(cls0)) return true;
+  const cls = typeof el.className === "string" ? el.className : "";
+  if (/text-(footnote|caption)/.test(cls)) return true;
   // ユーザー発言の段落は class に text-[16px] leading-[22px] を持つ
   // （返信は whitespace-pre-line）。選択肢タップ送信など入力欄を経由しない
   // 発言もこれで除外できる。送信記録との照合は予備として残す。
-  const cls = typeof el.className === "string" ? el.className : "";
   if (cls.includes("text-[16px]") && cls.includes("leading-[22px]")) return true;
   // 画面隅に浮く通知らしい要素: fixed配置の祖先の中にある小さいブロックは除外
   // （チャット本文は通常フロー配置なので影響しない）
@@ -826,7 +853,7 @@ function isChatPage() {
 let warmedKey = "";
 function warmup() {
   if (!isCurrentGeneration()) return;
-  const reader = settings.reader === "lexibit" || settings.reader === "mame-tts" ? settings.reader : "chibi-yomi";
+  const reader = globalThis.normalizeReader(settings.reader);
   const key = `${settings.voice}:${reader}`;
   if (!settings.enabled || !isChatPage() || warmedKey === key) return;
   warmedKey = key;

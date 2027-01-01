@@ -120,7 +120,7 @@ chrome.runtime.onInstalled.addListener(() => {
     if (chrome.runtime.lastError || !tabs) return;
     for (const tab of tabs) {
       if (!tab.id) continue;
-      chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] }).catch(() => {});
+      chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["shared.js", "content.js"] }).catch(() => {});
     }
   });
 });
